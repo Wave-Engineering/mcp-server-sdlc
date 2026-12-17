@@ -360,7 +360,7 @@ GitHub lets you request only the fields you need; GitLab always dumps the whole 
 
 **Gotchas:**
 - `gh pr create` doesn't return JSON. Create then immediately `gh pr view <num> --json number,url,state,headRefName,baseRefName` to get the normalized response.
-- `glab mr create --yes` prints the URL on stdout; parse the trailing URL and re-query with `glab api projects/<enc>/merge_requests?source_branch=<head>` for the full object (never `glab mr view -F json`; see #383). Pattern proven in `lib/adapters/pr-create-gitlab.ts`.
+- GitLab `pr_create` POSTs to `glab api --method POST projects/<enc>/merge_requests` with `--raw-field` values and reads the iid and URL from the response (#624): the `glab mr create` porcelain once exited 0 and created nothing. A 0-exit response without an integer `iid` is a failure, because `glab api` can exit 0 on an HTTP error (#502). Only the idempotent "already exists" path re-queries, with `glab api projects/<enc>/merge_requests?source_branch=<head>&state=opened` (never `glab mr view -F json`; see #383). Pattern in `lib/adapters/pr-create-gitlab.ts`.
 - For multi-line bodies, write a temp file (`/tmp/pr-body-<ts>.md`) and pass via `--body-file` (gh) or `--description "$(cat path)"` (glab). Do NOT inline multi-line content on the command line — it breaks quoting in obvious and non-obvious ways.
 - **The precheck gate (#592) runs in the handler, before the adapter.** `squash_message` is validated, then appended to the body as `## Squash commit`. A non-draft create reads the head branch's SHA on the platform (`remoteBranchSha`), then its `precheck` status (`precheckStatus`). Integration pairs skip both. The policy is in `lib/precheck-gate.ts`, not the adapters. See the README's "The precheck gate".
 

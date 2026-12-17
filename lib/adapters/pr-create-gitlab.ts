@@ -79,6 +79,9 @@ function fetchOpenedMrBySourceBranch(
   }
 }
 
+/** A title GitLab already reads as a draft: `Draft:`/`WIP:`, `[Draft]`, `(Draft)`. */
+const DRAFT_TITLE = /^\s*(?:(?:draft|wip)\s*:|\[\s*(?:draft|wip)\s*\]|\(\s*(?:draft|wip)\s*\))/i;
+
 /** The MR the create call returned: an integer iid is required, the rest is read when present. */
 function parseCreatedMr(stdout: string): {
   iid: number;
@@ -128,7 +131,7 @@ export async function prCreateGitlab(
     const project = projectSlugEncoded(args.repo);
     // GitLab models a draft as the `Draft: ` title prefix.
     const title =
-      args.draft && !/^\s*(draft|wip)\s*:/i.test(args.title) ? `Draft: ${args.title}` : args.title;
+      args.draft && !DRAFT_TITLE.test(args.title) ? `Draft: ${args.title}` : args.title;
     const createCmd = [
       'glab', 'api', '--method', 'POST', `projects/${project}/merge_requests`,
       '--raw-field', `source_branch=${head}`,
@@ -150,10 +153,15 @@ export async function prCreateGitlab(
     const created = result.exitCode === 0 ? parseCreatedMr(result.stdout) : null;
     if (created === null) {
       const out = `${result.stderr}\n${result.stdout}`.trim();
+      // runArgv's stderr falls back to "Command failed: <the whole command>" when
+      // the process wrote none, and that echo carries the title and description.
+      // Match the duplicate text only outside the echo, so an MR body that says
+      // "already exists" cannot send an unrelated failure down the duplicate path.
+      const theirs = `${result.stderr.startsWith('Command failed:') ? '' : result.stderr}\n${result.stdout}`;
       // GitLab answers 409 "Another open merge request already exists for this
       // source branch" on a duplicate (on either exit path). Treat as the
       // idempotent path: look up + return the existing OPEN MR.
-      if (out.toLowerCase().includes('already exists')) {
+      if (theirs.toLowerCase().includes('already exists')) {
         const existing = lookupGitlabMr(head, cwd, args.repo);
         if (existing) return { ok: true, data: existing };
         return {

@@ -1,9 +1,9 @@
 /**
  * Resolve the authenticated GitLab user's username via `glab api /user` (#577).
  *
- * Used to self-assign MRs at creation: `glab mr create --assignee <username>`.
- * glab's `--assignee` takes usernames (not gh's server-resolved `@me`), so the
- * current user must be resolved first. No `--jq` flag (glab 1.36.0 rejects it) —
+ * Used to self-assign work: glab's `--assignee` takes usernames (not gh's
+ * server-resolved `@me`), so the current user must be resolved first. (`pr_create`
+ * assigns by id through the API instead, see {@link resolveGitlabSelfIdSync}.) No `--jq` flag (glab 1.36.0 rejects it) —
  * parse the JSON in-process, per `lesson_origin_ops_pitfalls`.
  *
  * NON-FATAL BY DESIGN: returns `null` on any failure (glab unauthed, network,

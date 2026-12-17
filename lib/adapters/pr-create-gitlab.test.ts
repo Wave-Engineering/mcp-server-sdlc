@@ -352,6 +352,38 @@ describe('prCreateGitlab — subprocess boundary', () => {
     expect(unquote(findCall(POST))).not.toContain('Draft: Draft:');
   });
 
+  test('titles GitLab already reads as drafts get no second prefix', async () => {
+    for (const t of ['WIP: x', '[Draft] x', '(draft) x', 'draft: x']) {
+      resetExecMock();
+      onExec('git branch --show-current', 'feature/d2\n');
+      onExec(POST, mrJson(63, 'feature/d2', 'main'));
+      await prCreateGitlab({ title: t, body: 'b', base: 'main', draft: true });
+      expect(unquote(findCall(POST))).toContain(`--raw-field title=${t}`);
+      expect(unquote(findCall(POST))).not.toContain('Draft: ' + t);
+    }
+    // a title that merely starts with the word is not a draft marker
+    resetExecMock();
+    onExec('git branch --show-current', 'feature/d3\n');
+    onExec(POST, mrJson(64, 'feature/d3', 'main'));
+    await prCreateGitlab({ title: 'Drafting rules', body: 'b', base: 'main', draft: true });
+    expect(unquote(findCall(POST))).toContain('--raw-field title=Draft: Drafting rules');
+  });
+
+  test('a body that says "already exists" does not turn another failure into the duplicate path', async () => {
+    onExec('git branch --show-current', 'feature/echo\n');
+    // runArgv's stderr fallback: "Command failed: <whole command>" (the command carries the body).
+    onExec(POST, () => {
+      const err = new Error(
+        "Command failed: 'glab' 'api' '--method' 'POST' '--raw-field' 'description=the 409 already exists answer'",
+      ) as ThrowableError;
+      err.status = 1; // no stderr: runArgv falls back to err.message
+      throw err;
+    });
+    const result = await prCreateGitlab({ title: 't', body: 'the 409 already exists answer', base: 'main' });
+    expectErr(result);
+    expect(result.code).toBe('glab_mr_create_failed');
+  });
+
   test('a non-draft create never adds the prefix', async () => {
     onExec('git branch --show-current', 'feature/nd\n');
     onExec(POST, mrJson(62, 'feature/nd', 'main'));
