@@ -10,6 +10,9 @@ import type { AdapterResult, PrCreateResponse } from './types.ts';
 
 // Subprocess-boundary tests for the GitLab pr_create adapter (R-15).
 // Integration-level coverage stays in tests/pr_create.test.ts.
+//
+// The MR is created through `glab api --method POST .../merge_requests` (#624),
+// not the `glab mr create` porcelain: the POST's own response carries the iid.
 
 interface ThrowableError extends Error {
   stderr?: string;
@@ -54,89 +57,74 @@ function optsForCall(needle: string): { cwd?: string } | undefined {
     : undefined;
 }
 
+/** A GitLab MR as the create endpoint (and the list endpoint) return it. */
+function mrJson(iid: number, source: string, target: string, url = `https://gitlab.com/o/r/-/merge_requests/${iid}`) {
+  return JSON.stringify({ iid, web_url: url, state: 'opened', source_branch: source, target_branch: target });
+}
+
+const POST = 'glab api --method POST';
+
 beforeEach(() => {
   resetExecMock();
 });
 
 describe('prCreateGitlab — subprocess boundary', () => {
-  test('glab CLI invocation matches expected argv shape (happy path)', async () => {
+  test('creates through the REST API; argv shape (happy path)', async () => {
     onExec('git branch --show-current', 'feature/gl\n');
-    onExec('glab mr create', 'https://gitlab.com/o/r/-/merge_requests/9\n');
-    // Self-assign resolves the current user via `glab api /user` (#577).
-    onExec('glab api /user', JSON.stringify({ username: 'bj-bots' }));
-    // Post-create lookup goes via `glab api projects/.../merge_requests?source_branch=...`
-    // (#383 — `glab mr view -F json` does not exist on glab 1.36.0).
-    onExec(
-      'merge_requests?source_branch',
-      JSON.stringify([{
-        iid: 9,
-        web_url: 'https://gitlab.com/o/r/-/merge_requests/9',
-        state: 'opened',
-        source_branch: 'feature/gl',
-        target_branch: 'main',
-      }]),
-    );
+    // The current user, for assignee_id (#577): the API takes an id.
+    onExec('glab api /user', JSON.stringify({ username: 'bj-bots', id: 4242 }));
+    onExec(POST, mrJson(9, 'feature/gl', 'main'));
 
-    const result = await prCreateGitlab({
-      title: 'a title',
-      body: 'a body',
-      base: 'main',
-    });
+    const result = await prCreateGitlab({ title: 'a title', body: 'a body', base: 'main' });
 
     expectOk(result);
     expect(result.data.number).toBe(9);
+    expect(result.data.created).toBe(true);
 
-    const createCall = findCall('glab mr create');
-    expect(createCall).toContain('--title');
-    expect(createCall).toContain('a title');
-    expect(createCall).toContain('--description');
-    expect(createCall).toContain('a body');
-    expect(createCall).toContain('--target-branch');
-    expect(createCall).toContain('main');
-    expect(createCall).toContain('--source-branch');
-    expect(createCall).toContain('feature/gl');
-    // --yes is the load-bearing non-interactive flag for glab.
-    expect(createCall).toContain('--yes');
-    // Self-assign at creation (#577): resolved username, not gh's `@me`.
-    expect(createCall).toContain("'--assignee' 'bj-bots'");
-    expect(createCall).not.toContain('--draft');
-    // Regression guard for #383: post-create lookup MUST NOT use
-    // `glab mr view -F json` (the broken pre-#383 form).
+    const createCall = findCall(POST);
+    expect(unquote(createCall)).toContain('projects/:id/merge_requests');
+    expect(unquote(createCall)).toContain('--raw-field source_branch=feature/gl');
+    expect(unquote(createCall)).toContain('--raw-field target_branch=main');
+    expect(unquote(createCall)).toContain('--raw-field title=a title');
+    expect(unquote(createCall)).toContain('--raw-field description=a body');
+    // Self-assign at creation (#577): the resolved numeric id.
+    expect(unquote(createCall)).toContain('--raw-field assignee_id=4242');
+    expect(unquote(createCall)).not.toContain('Draft:');
+
+    // #624: the porcelain is gone, and the response is not re-fetched.
+    expect(execCalls().some((c) => unquote(c).includes('glab mr create'))).toBe(false);
+    expect(execCalls().some((c) => c.includes('merge_requests?source_branch'))).toBe(false);
+    // Regression guard for #383: never `glab mr view -F json`.
     expect(execCalls().some((c) => c.includes('mr view') && c.includes('-F'))).toBe(false);
   });
 
-  test('self-assign omitted (not fatal) when glab api /user fails (#577)', async () => {
+  test('assignee omitted (not fatal) when glab api /user fails (#577)', async () => {
     onExec('git branch --show-current', 'feature/solo\n');
-    onExec('glab mr create', 'created\n');
-    // No `glab api /user` stub → unmatched → resolveGitlabSelfSync returns null.
-    // The MR must still be created, just without --assignee.
-    onExec(
-      'merge_requests?source_branch',
-      JSON.stringify([{
-        iid: 30,
-        web_url: 'https://gitlab.com/o/r/-/merge_requests/30',
-        state: 'opened',
-        source_branch: 'feature/solo',
-        target_branch: 'main',
-      }]),
-    );
+    // No `glab api /user` stub → unmatched → the id resolves to null. The MR
+    // must still be created, just without assignee_id.
+    onExec(POST, mrJson(30, 'feature/solo', 'main'));
 
     const result = await prCreateGitlab({ title: 't', body: 'b', base: 'main' });
     expectOk(result);
-    const createCall = findCall('glab mr create');
-    expect(createCall).not.toContain('--assignee');
+    expect(unquote(findCall(POST))).not.toContain('assignee_id');
     expect(result.data.number).toBe(30);
+  });
+
+  test('assignee omitted when the /user response carries no numeric id', async () => {
+    onExec('git branch --show-current', 'feature/noid\n');
+    onExec('glab api /user', JSON.stringify({ username: 'bj-bots' }));
+    onExec(POST, mrJson(31, 'feature/noid', 'main'));
+
+    const result = await prCreateGitlab({ title: 't', body: 'b', base: 'main' });
+    expectOk(result);
+    expect(unquote(findCall(POST))).not.toContain('assignee_id');
   });
 
   test('self-assigns linked Closes #N issues on MR create (#578)', async () => {
     onExec('git branch --show-current', 'fix/9-y\n');
-    onExec('glab mr create', 'created\n');
-    onExec('glab api /user', JSON.stringify({ username: 'bj-bots' }));
+    onExec('glab api /user', JSON.stringify({ username: 'bj-bots', id: 7 }));
     onExec('glab issue update 12', 'ok\n');
-    onExec('merge_requests?source_branch', JSON.stringify([{
-      iid: 40, web_url: 'https://gitlab.com/o/r/-/merge_requests/40',
-      state: 'opened', source_branch: 'fix/9-y', target_branch: 'main',
-    }]));
+    onExec(POST, mrJson(40, 'fix/9-y', 'main'));
 
     const result = await prCreateGitlab({ title: 't', body: 'Closes #12', base: 'main' });
     expectOk(result);
@@ -147,37 +135,16 @@ describe('prCreateGitlab — subprocess boundary', () => {
 
   test('runs glab in args.cwd when supplied (#453)', async () => {
     onExec('git branch --show-current', 'feature/rooted\n');
-    onExec('glab mr create', 'created\n');
-    onExec(
-      'merge_requests?source_branch',
-      JSON.stringify([{
-        iid: 21,
-        web_url: 'https://gitlab.com/o/r/-/merge_requests/21',
-        state: 'opened',
-        source_branch: 'feature/rooted',
-        target_branch: 'main',
-      }]),
-    );
+    onExec(POST, mrJson(21, 'feature/rooted', 'main'));
 
     await prCreateGitlab({ title: 't', body: 'b', base: 'main', cwd: '/work/tree' });
     expect(optsForCall('git branch --show-current')?.cwd).toBe('/work/tree');
-    expect(optsForCall('glab mr create')?.cwd).toBe('/work/tree');
-    expect(optsForCall('merge_requests?source_branch')?.cwd).toBe('/work/tree');
+    expect(optsForCall(POST)?.cwd).toBe('/work/tree');
   });
 
-  test('parses post-create MR lookup response into PrCreateResponse', async () => {
+  test('parses the POST response into PrCreateResponse', async () => {
     onExec('git branch --show-current', 'feature/y\n');
-    onExec('glab mr create', 'created\n');
-    onExec(
-      'merge_requests?source_branch',
-      JSON.stringify([{
-        iid: 12,
-        web_url: 'https://gitlab.com/o/r/-/merge_requests/12',
-        state: 'opened',
-        source_branch: 'feature/y',
-        target_branch: 'develop',
-      }]),
-    );
+    onExec(POST, mrJson(12, 'feature/y', 'develop'));
 
     const result = await prCreateGitlab({ title: 't', body: 'b', base: 'develop' });
     expectOk(result);
@@ -191,11 +158,87 @@ describe('prCreateGitlab — subprocess boundary', () => {
     });
   });
 
-  test('returns AdapterResult{ok:false, code} on glab failure (not thrown)', async () => {
+  test('a source branch whose only existing MR is merged gets a NEW MR (#624)', async () => {
+    // The #1545 shape: flight branch with an earlier merged MR. The create
+    // never consults earlier MRs; it POSTs and returns the new MR's iid.
+    onExec('git branch --show-current', 'chore/44-P2W1-flight\n');
+    onExec(POST, mrJson(51, 'chore/44-P2W1-flight', 'kahuna/25-P2W1'));
+
+    const result = await prCreateGitlab({
+      title: 'rework',
+      body: 'b',
+      base: 'kahuna/25-P2W1',
+      repo: 'o/r',
+    });
+    expectOk(result);
+    expect(result.data.number).toBe(51);
+    expect(result.data.created).toBe(true);
+    expect(execCalls().filter((c) => unquote(c).includes(POST)).length).toBe(1);
+    expect(execCalls().some((c) => unquote(c).includes('glab mr create'))).toBe(false);
+  });
+
+  test('a 0-exit POST whose response has no integer iid is ok:false, never success (#624)', async () => {
+    onExec('git branch --show-current', 'feature/ghost\n');
+    onExec(POST, JSON.stringify({ message: 'created' }));
+
+    const result = await prCreateGitlab({ title: 't', body: 'b', base: 'main' });
+    expectErr(result);
+    expect(result.code).toBe('glab_mr_create_no_iid');
+    expect(result.error).toContain('source_branch=feature/ghost');
+  });
+
+  test('a 0-exit POST with an unparseable response is ok:false (#624)', async () => {
+    onExec('git branch --show-current', 'feature/blank\n');
+    onExec(POST, '');
+
+    const result = await prCreateGitlab({ title: 't', body: 'b', base: 'main' });
+    expectErr(result);
+    expect(result.code).toBe('glab_mr_create_no_iid');
+  });
+
+  test('glab api exits 0 on an HTTP error (#502): the error body is surfaced, not a success (#624)', async () => {
+    onExec('git branch --show-current', 'feature/forbidden\n');
+    onExec(POST, JSON.stringify({ message: '403 Forbidden' }));
+
+    const result = await prCreateGitlab({ title: 't', body: 'b', base: 'main' });
+    expectErr(result);
+    expect(result.code).toBe('glab_mr_create_no_iid');
+    expect(result.error).toContain('403 Forbidden');
+  });
+
+  test('a 409 "already exists" body on exit 0 still takes the idempotent path', async () => {
+    onExec('git branch --show-current', 'feature/dup0\n');
+    onExec('merge_requests?source_branch', JSON.stringify([
+      {
+        iid: 78,
+        web_url: 'https://gitlab.com/o/r/-/merge_requests/78',
+        state: 'opened',
+        source_branch: 'feature/dup0',
+        target_branch: 'main',
+      },
+    ]));
+    onExec(POST, JSON.stringify({ message: ['Another open merge request already exists for this source branch: !78'] }));
+
+    const result = await prCreateGitlab({ title: 't', body: 'b', base: 'main' });
+    expectOk(result);
+    expect(result.data.number).toBe(78);
+    expect(result.data.created).toBe(false);
+  });
+
+  test('a string iid is not an iid (#624)', async () => {
+    onExec('git branch --show-current', 'feature/str\n');
+    onExec(POST, JSON.stringify({ iid: '12', web_url: 'https://x' }));
+
+    const result = await prCreateGitlab({ title: 't', body: 'b', base: 'main' });
+    expectErr(result);
+    expect(result.code).toBe('glab_mr_create_no_iid');
+  });
+
+  test('returns AdapterResult{ok:false, code} on API failure (not thrown)', async () => {
     onExec('git branch --show-current', 'feature/z\n');
-    onExec('glab mr create', () => {
-      const err = new Error('glab: not authenticated') as ThrowableError;
-      err.stderr = 'glab: not authenticated';
+    onExec(POST, () => {
+      const err = new Error('glab: 401 Unauthorized') as ThrowableError;
+      err.stderr = 'glab: 401 Unauthorized';
       err.status = 1;
       throw err;
     });
@@ -203,137 +246,118 @@ describe('prCreateGitlab — subprocess boundary', () => {
     const result = await prCreateGitlab({ title: 't', body: 'b', base: 'main' });
     expectErr(result);
     expect(result.code).toBe('glab_mr_create_failed');
-    expect(result.error).toContain('glab mr create failed');
+    expect(result.error).toContain('401 Unauthorized');
   });
 
-  test('idempotent path: "already exists" → looks up existing MR and returns created:false', async () => {
+  test('idempotent path: 409 "already exists" → looks up the OPEN MR and returns created:false', async () => {
     onExec('git branch --show-current', 'feature/dup\n');
-    onExec('glab mr create', () => {
-      const err = new Error('Another open merge request already exists') as ThrowableError;
-      err.stderr = 'Another open merge request already exists';
-      err.status = 1;
-      throw err;
-    });
-    onExec(
-      'merge_requests?source_branch',
-      JSON.stringify([{
+    onExec('merge_requests?source_branch', JSON.stringify([
+      {
         iid: 77,
         web_url: 'https://gitlab.com/o/r/-/merge_requests/77',
         state: 'opened',
         source_branch: 'feature/dup',
         target_branch: 'main',
-      }]),
-    );
+      },
+    ]));
+    onExec(POST, () => {
+      const err = new Error('409 Conflict') as ThrowableError;
+      err.stderr = 'glab: 409 {message: ["Another open merge request already exists for this source branch: !77"]}';
+      err.status = 1;
+      throw err;
+    });
 
     const result = await prCreateGitlab({ title: 't', body: 'b', base: 'main' });
     expectOk(result);
     expect(result.data.number).toBe(77);
     expect(result.data.created).toBe(false);
+    // The lookup asks for OPENED MRs only: a merged MR is never the flight's.
+    expect(findCall('merge_requests?source_branch')).toContain('state=opened');
   });
 
-  test('-R flag forwarded on create when args.repo provided; lookup uses URL-encoded slug', async () => {
+  test('409 "already exists" with no opened MR found is mr_exists_lookup_failed', async () => {
+    onExec('git branch --show-current', 'feature/dup2\n');
+    onExec('merge_requests?source_branch', JSON.stringify([]));
+    onExec(POST, () => {
+      const err = new Error('409') as ThrowableError;
+      err.stderr = 'Another open merge request already exists for this source branch';
+      err.status = 1;
+      throw err;
+    });
+
+    const result = await prCreateGitlab({ title: 't', body: 'b', base: 'main' });
+    expectErr(result);
+    expect(result.code).toBe('mr_exists_lookup_failed');
+  });
+
+  test('the project rides in the URL, URL-encoded; no -R flag when args.repo is provided', async () => {
     onExec('git branch --show-current', 'feature/cross\n');
-    onExec('glab mr create', 'created\n');
-    onExec(
-      'merge_requests?source_branch',
-      JSON.stringify([{
-        iid: 5,
-        web_url: 'https://gitlab.com/Org/Other/-/merge_requests/5',
-        state: 'opened',
-        source_branch: 'feature/cross',
-        target_branch: 'main',
-      }]),
-    );
+    onExec(POST, mrJson(5, 'feature/cross', 'main', 'https://gitlab.com/Org/Other/-/merge_requests/5'));
 
     await prCreateGitlab({ title: 't', body: 'b', base: 'main', repo: 'Org/Other' });
-    const create = findCall('glab mr create');
-    expect(create).toContain('-R');
-    expect(create).toContain('Org/Other');
-    // Post-create lookup uses `glab api projects/<encoded>/merge_requests?...`
-    // — URL-encoded slug, no `-R` flag (the API path carries the project).
-    const apiLookup = findCall('merge_requests?source_branch');
-    expect(apiLookup).toContain('Org%2FOther');
-    expect(apiLookup).toContain('source_branch=feature%2Fcross');
+    const create = unquote(findCall(POST));
+    expect(create).toContain('projects/Org%2FOther/merge_requests');
+    expect(create).not.toContain(' -R ');
   });
 
   test('default-branch resolution via glab api projects/<encoded> when args.base undefined', async () => {
     onExec('git branch --show-current', 'feature/no-base\n');
-    // Post-create lookup match — registered FIRST so the MR-listing call
-    // doesn't fall through to the default-branch matcher.
-    onExec(
-      'merge_requests?source_branch',
-      JSON.stringify([{
-        iid: 33,
-        web_url: 'https://gitlab.com/Org/Repo/-/merge_requests/33',
-        state: 'opened',
-        source_branch: 'feature/no-base',
-        target_branch: 'main',
-      }]),
-    );
-    onExec(
-      'glab api projects/',
-      JSON.stringify({ default_branch: 'main' }),
-    );
-    onExec('glab mr create', 'created\n');
+    // Registered FIRST so the POST doesn't fall through to the default-branch matcher.
+    onExec(POST, mrJson(33, 'feature/no-base', 'main', 'https://gitlab.com/Org/Repo/-/merge_requests/33'));
+    onExec('glab api projects/', JSON.stringify({ default_branch: 'main' }));
 
     const result = await prCreateGitlab({ title: 't', body: 'b', repo: 'Org/Repo' });
     expectOk(result);
 
-    const probe = findCall('glab api projects/');
+    const probe = findCall('glab api projects/Org%2FRepo');
     // GitLab requires URL-encoded slug
     expect(probe).toContain('Org%2FRepo');
-    // Confirm resolved branch flowed into create.
-    expect(findCall('glab mr create')).toContain('main');
+    // Confirm the resolved branch flowed into the create.
+    expect(unquote(findCall(POST))).toContain('--raw-field target_branch=main');
   });
 
-  test('nested GitLab group path is forwarded verbatim and URL-encoded for api lookup (#290)', async () => {
+  test('nested GitLab group path is URL-encoded in the API path (#290)', async () => {
     // Regression guard: the deep group path
     // `example-group/internal/tools/orion/orion-portal-ui`
     // (4 `/` levels) was the exact case that motivated #290's regex fix.
-    // The adapter must forward the slug verbatim to `-R` and URL-encode
-    // every `/` (→ `%2F`) for the api lookup path segment.
+    // The adapter must URL-encode every `/` (→ `%2F`) in the project segment.
     const repo = 'example-group/internal/tools/orion/orion-portal-ui';
     onExec('git branch --show-current', 'feature/nested\n');
-    onExec('glab mr create', 'created\n');
-    onExec(
-      'merge_requests?source_branch',
-      JSON.stringify([{
-        iid: 42,
-        web_url: `https://gitlab.com/${repo}/-/merge_requests/42`,
-        state: 'opened',
-        source_branch: 'feature/nested',
-        target_branch: 'main',
-      }]),
-    );
+    onExec(POST, mrJson(42, 'feature/nested', 'main', `https://gitlab.com/${repo}/-/merge_requests/42`));
 
     const result = await prCreateGitlab({ title: 't', body: 'b', base: 'main', repo });
     expectOk(result);
     expect(result.data.number).toBe(42);
 
-    // `-R` carries the slug verbatim (glab handles URL-encoding for it).
-    const create = findCall('glab mr create');
-    expect(create).toContain('-R');
-    expect(create).toContain(repo);
-    // The api lookup path replaces every `/` with `%2F` — 4 `/` →
-    // 4 `%2F` in the encoded slug.
-    const apiLookup = findCall('merge_requests?source_branch');
+    const create = unquote(findCall(POST));
     const encoded = repo.replace(/\//g, '%2F');
-    expect(apiLookup).toContain(encoded);
+    expect(create).toContain(`projects/${encoded}/merge_requests`);
     // Belt-and-suspenders: count the encoded separators to make sure no
     // `/` leaked into the api path (which would split the URL segments).
     expect((encoded.match(/%2F/g) ?? []).length).toBe(4);
   });
 
-  test('post-create lookup failure surfaces glab_mr_view_failed (regression guard for soft-fallback)', async () => {
-    onExec('git branch --show-current', 'feature/orphan\n');
-    onExec('glab mr create', 'created\n');
-    // Lookup returns empty array — no opened MR found despite create succeeding
-    onExec('merge_requests?source_branch', JSON.stringify([]));
+  test('a draft create sends the "Draft: " title prefix (once)', async () => {
+    onExec('git branch --show-current', 'feature/d\n');
+    onExec(POST, mrJson(60, 'feature/d', 'main'));
 
-    const result = await prCreateGitlab({ title: 't', body: 'b', base: 'main' });
-    expectErr(result);
-    expect(result.code).toBe('glab_mr_view_failed');
-    expect(result.error).toContain('source_branch=feature/orphan');
-    expect(result.error).toContain('verify in the GitLab UI');
+    await prCreateGitlab({ title: 'work in progress', body: 'b', base: 'main', draft: true });
+    expect(unquote(findCall(POST))).toContain('--raw-field title=Draft: work in progress');
+
+    resetExecMock();
+    onExec('git branch --show-current', 'feature/d\n');
+    onExec(POST, mrJson(61, 'feature/d', 'main'));
+    await prCreateGitlab({ title: 'Draft: already', body: 'b', base: 'main', draft: true });
+    expect(unquote(findCall(POST))).toContain('--raw-field title=Draft: already');
+    expect(unquote(findCall(POST))).not.toContain('Draft: Draft:');
+  });
+
+  test('a non-draft create never adds the prefix', async () => {
+    onExec('git branch --show-current', 'feature/nd\n');
+    onExec(POST, mrJson(62, 'feature/nd', 'main'));
+
+    await prCreateGitlab({ title: 'ready', body: 'b', base: 'main' });
+    expect(unquote(findCall(POST))).toContain('--raw-field title=ready');
+    expect(unquote(findCall(POST))).not.toContain('Draft:');
   });
 });

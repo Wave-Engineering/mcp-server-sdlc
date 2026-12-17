@@ -110,17 +110,16 @@ describe('pr_create handler', () => {
   test('gitlab_happy_path — creates MR and returns normalized response', async () => {
     onExec('git remote get-url origin', 'git@gitlab.com:org/repo.git\n');
     onExec('git branch --show-current', 'feature/76-pr-create\n');
-    onExec('glab mr create', 'https://gitlab.com/org/repo/-/merge_requests/7\n');
-    // Post-create lookup uses `glab api projects/.../merge_requests?source_branch=...` (#383)
+    // The MR is created through the REST API (#624); the POST's response is the MR.
     onExec(
-      'merge_requests?source_branch',
-      JSON.stringify([{
+      'glab api --method POST',
+      JSON.stringify({
         iid: 7,
         web_url: 'https://gitlab.com/org/repo/-/merge_requests/7',
         state: 'opened',
         source_branch: 'feature/76-pr-create',
         target_branch: 'main',
-      }]),
+      }),
     );
 
     const result = await handler.execute({
@@ -167,19 +166,18 @@ describe('pr_create handler', () => {
     expect(createCall).toContain('--draft');
   });
 
-  test('draft_flag_gitlab — passes --draft to glab mr create', async () => {
+  test('draft_flag_gitlab — sends the Draft: title prefix on the API create', async () => {
     onExec('git remote get-url origin', 'git@gitlab.com:org/repo.git\n');
     onExec('git branch --show-current', 'feature/76-pr-create\n');
-    onExec('glab mr create', 'https://gitlab.com/org/repo/-/merge_requests/8\n');
     onExec(
-      'merge_requests?source_branch',
-      JSON.stringify([{
+      'glab api --method POST',
+      JSON.stringify({
         iid: 8,
         web_url: 'https://gitlab.com/org/repo/-/merge_requests/8',
         state: 'opened',
         source_branch: 'feature/76-pr-create',
         target_branch: 'main',
-      }]),
+      }),
     );
 
     const result = await handler.execute({
@@ -191,8 +189,8 @@ describe('pr_create handler', () => {
     const data = parseResult(result);
     expect(data.ok).toBe(true);
 
-    const createCall = findCall('glab mr create');
-    expect(createCall).toContain('--draft');
+    const createCall = findCall('glab api --method POST');
+    expect(createCall).toContain('title=Draft: t');
   });
 
   test('missing_required_title — schema rejects', async () => {
@@ -246,17 +244,17 @@ describe('pr_create handler', () => {
   test('default_branch_resolution_gitlab — base omitted resolves via glab api', async () => {
     onExec('git remote get-url origin', 'git@gitlab.com:org/repo.git\n');
     onExec('git branch --show-current', 'feature/159-default-branch\n');
-    // Post-create lookup match — registered FIRST so the merge_requests
-    // listing call doesn't fall through to the broader `glab api` mock below.
+    // The create POST — registered FIRST so it doesn't fall through to the
+    // broader `glab api` mock below.
     onExec(
-      'merge_requests?source_branch',
-      JSON.stringify([{
+      'glab api --method POST',
+      JSON.stringify({
         iid: 7,
         web_url: 'https://gitlab.com/org/repo/-/merge_requests/7',
         state: 'opened',
         source_branch: 'feature/159-default-branch',
         target_branch: 'develop',
-      }]),
+      }),
     );
     // glab api projects/:id — no --jq flag (handler parses JSON in-process).
     onExec('glab api', () => {
@@ -276,7 +274,6 @@ describe('pr_create handler', () => {
         path_with_namespace: 'org/repo',
       });
     });
-    onExec('glab mr create', 'https://gitlab.com/org/repo/-/merge_requests/7\n');
 
     const result = await handler.execute({
       title: 'feat: default branch',
@@ -286,9 +283,8 @@ describe('pr_create handler', () => {
     expect(data.ok).toBe(true);
     expect(data.base).toBe('develop');
 
-    const createCall = findCall('glab mr create');
-    expect(createCall).toContain('--target-branch');
-    expect(createCall).toContain("'develop'");
+    const createCall = findCall('glab api --method POST');
+    expect(createCall).toContain('target_branch=develop');
   });
 
   test('explicit_base_wins — auto-resolution skipped when base is provided', async () => {
@@ -420,7 +416,7 @@ describe('pr_create handler', () => {
     onExec('git remote get-url origin', 'git@gitlab.com:org/repo.git\n');
     onExec('git branch --show-current', 'feature/76-pr-create\n');
     failExec(
-      'glab mr create',
+      'glab api --method POST',
       'Another open merge request already exists for this source branch',
     );
     onExec(
@@ -484,22 +480,18 @@ describe('pr_create handler', () => {
     expect(viewCall).toContain('Wave-Engineering/mcp-server-sdlc');
   });
 
-  test('route_with_repo_gitlab — appends -R to glab mr create when repo provided; lookup uses URL-encoded slug', async () => {
+  test('route_with_repo_gitlab — the API create targets the URL-encoded slug of repo (no -R)', async () => {
     onExec('git remote get-url origin', 'git@gitlab.com:cwd-org/cwd-repo.git\n');
     onExec('git branch --show-current', 'feature/196-cross-repo\n');
     onExec(
-      'glab mr create',
-      'https://gitlab.com/target-org/target-repo/-/merge_requests/8\n',
-    );
-    onExec(
-      'merge_requests?source_branch',
-      JSON.stringify([{
+      'glab api --method POST',
+      JSON.stringify({
         iid: 8,
         web_url: 'https://gitlab.com/target-org/target-repo/-/merge_requests/8',
         state: 'opened',
         source_branch: 'feature/196-cross-repo',
         target_branch: 'main',
-      }]),
+      }),
     );
 
     const result = await handler.execute({
@@ -512,14 +504,29 @@ describe('pr_create handler', () => {
     expect(data.ok).toBe(true);
     expect(data.number).toBe(8);
 
-    const createCall = findCall('glab mr create');
-    expect(createCall).toContain('-R');
-    expect(createCall).toContain('target-org/target-repo');
-    // Post-create lookup uses `glab api projects/<encoded>/merge_requests?...`
-    // — URL-encoded slug in the path, no `-R` flag (#383).
-    const apiCall = findCall('merge_requests?source_branch');
-    expect(apiCall).toContain('target-org%2Ftarget-repo');
-    expect(apiCall).toContain('source_branch=feature%2F196-cross-repo');
+    // The project rides in the URL, URL-encoded: no `-R` flag, and the create
+    // does not re-fetch the MR (#624).
+    const createCall = findCall('glab api --method POST');
+    expect(createCall).toContain('projects/target-org%2Ftarget-repo/merge_requests');
+    expect(createCall).not.toContain("'-R'");
+    expect(execCalls().some((c) => c.includes('merge_requests?source_branch'))).toBe(false);
+  });
+
+  test('gitlab_no_iid — a 0-exit create whose response has no iid is ok:false, never success (#624)', async () => {
+    onExec('git remote get-url origin', 'git@gitlab.com:org/repo.git\n');
+    onExec('git branch --show-current', 'chore/44-P2W1-flight\n');
+    onExec('glab api --method POST', JSON.stringify({ message: 'created' }));
+
+    const result = await handler.execute({
+      title: 'rework',
+      body: 'b',
+      base: 'kahuna/25-P2W1',
+      draft: true,
+    });
+    const data = parseResult(result);
+    expect(data.ok).toBe(false);
+    expect(data.code).toBe('glab_mr_create_no_iid');
+    expect(data.number).toBeUndefined();
   });
 
   test('regression_without_repo — gh pr create argv has no --repo flag', async () => {
@@ -569,16 +576,15 @@ describe('pr_create handler', () => {
     // Remote URL identifies gitlab — handler must dispatch to glab path.
     onExec('git remote get-url origin', 'https://gitlab.com/org/repo.git\n');
     onExec('git branch --show-current', 'feature/76-pr-create\n');
-    onExec('glab mr create', 'https://gitlab.com/org/repo/-/merge_requests/11\n');
     onExec(
-      'merge_requests?source_branch',
-      JSON.stringify([{
+      'glab api --method POST',
+      JSON.stringify({
         iid: 11,
         web_url: 'https://gitlab.com/org/repo/-/merge_requests/11',
         state: 'opened',
         source_branch: 'feature/76-pr-create',
         target_branch: 'main',
-      }]),
+      }),
     );
 
     const result = await handler.execute({

@@ -249,6 +249,15 @@ describe('GitLab CLI flag shapes', () => {
     return;
   }
 
+  test('glab api accepts --method and --raw-field (pr_create POSTs the MR, #624)', () => {
+    // pr_create on GitLab creates the MR with
+    // `glab api --method POST projects/<encoded>/merge_requests --raw-field k=v ...`.
+    // We can't hit a real API without credentials, so verify the flags exist.
+    const help = captureHelp('glab api --help');
+    matchOrSkip(help, /--method/);
+    matchOrSkip(help, /--raw-field/);
+  });
+
   test('glab api accepts URL paths (project lookup shape)', () => {
     // Used by ibm handler, pr_create handler, etc.
     // This test verifies that `glab api projects/<encoded>` is a valid form.

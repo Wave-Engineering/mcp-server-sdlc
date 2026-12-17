@@ -32,6 +32,24 @@ export function resolveGitlabSelfSync(cwd?: string): string | null {
   }
 }
 
+/**
+ * The authenticated GitLab user's numeric id, for the REST API's `assignee_id`
+ * (the MR create endpoint takes an id, not a username). Same non-fatal contract
+ * as {@link resolveGitlabSelfSync}: `null` on any failure, so assignment never
+ * blocks MR creation.
+ */
+export function resolveGitlabSelfIdSync(cwd?: string): number | null {
+  const dir = cwd ?? projectDir();
+  const result = runArgv(['glab', 'api', '/user'], dir);
+  if (result.exitCode !== 0 || result.stdout.trim().length === 0) return null;
+  try {
+    const parsed = JSON.parse(result.stdout) as { id?: unknown };
+    return typeof parsed.id === 'number' && Number.isInteger(parsed.id) ? parsed.id : null;
+  } catch {
+    return null;
+  }
+}
+
 // `execSync` is intentionally re-imported above so adapter-level test files can
 // `mock.module('child_process', ...)` and intercept this module's subprocess
 // calls. See resolve-default-branch-gitlab.ts for the rationale.
