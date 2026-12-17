@@ -5,12 +5,14 @@
  * — the handler dispatches to either depending on cwd platform.
  *
  * GitLab divergences from the GitHub flow:
- * - `glab mr create --yes` (non-interactive); `gh pr create` doesn't need it.
- * - `glab mr create` doesn't print a parseable URL on stdout — re-fetch via
- *   `glab api projects/<encoded>/merge_requests?source_branch=<head>` to get the
- *   canonical IID + web_url. (Was `glab mr view <head> -F json` until #383, but
- *   `-F` is not a valid flag on any glab subcommand in 1.36.0; see the
- *   `lib/gitlab-api.ts` header comment for the broader rationale.)
+ * - The MR is created with `glab api --method POST projects/<encoded>/merge_requests`
+ *   (#624), not the `glab mr create` porcelain, which once exited 0 and created
+ *   nothing. The POST's own response carries the IID + web_url; a 0-exit response
+ *   without an IID is a failure. Only the idempotent "already exists" path
+ *   re-fetches, via `glab api projects/<encoded>/merge_requests?source_branch=<head>`
+ *   (was `glab mr view <head> -F json` until #383, but `-F` is not a valid flag
+ *   on any glab subcommand in 1.36.0; see the `lib/gitlab-api.ts` header comment
+ *   for the broader rationale).
  * - `glab api projects/<encoded>` for default branch (no `--jq` flag — parse
  *   the JSON in-process).
  */
@@ -18,7 +20,7 @@
 import { execSync } from 'child_process';
 import { runArgv } from '../shared/error-norm.js';
 import { resolveDefaultBranchGitlabSync } from './resolve-default-branch-gitlab.js';
-import { resolveGitlabSelfSync } from './resolve-gitlab-self.js';
+import { resolveGitlabSelfIdSync } from './resolve-gitlab-self.js';
 import { selfAssignLinkedIssuesGitlab, withLinkedAssign } from './self-assign-linked-issues.js';
 import type {
   AdapterResult,
@@ -77,6 +79,30 @@ function fetchOpenedMrBySourceBranch(
   }
 }
 
+/** A title GitLab already reads as a draft: `Draft:`/`WIP:`, `[Draft]`, `(Draft)`. */
+const DRAFT_TITLE = /^\s*(?:(?:draft|wip)\s*:|\[\s*(?:draft|wip)\s*\]|\(\s*(?:draft|wip)\s*\))/i;
+
+/** The MR the create call returned: an integer iid is required, the rest is read when present. */
+function parseCreatedMr(stdout: string): {
+  iid: number;
+  web_url: string;
+  source_branch?: string;
+  target_branch?: string;
+} | null {
+  try {
+    const mr = JSON.parse(stdout) as Record<string, unknown>;
+    if (typeof mr.iid !== 'number' || !Number.isInteger(mr.iid)) return null;
+    return {
+      iid: mr.iid,
+      web_url: typeof mr.web_url === 'string' ? mr.web_url : '',
+      source_branch: typeof mr.source_branch === 'string' ? mr.source_branch : undefined,
+      target_branch: typeof mr.target_branch === 'string' ? mr.target_branch : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function lookupGitlabMr(
   head: string,
   cwd: string,
@@ -95,57 +121,79 @@ export async function prCreateGitlab(
       ? args.base
       : resolveDefaultBranchGitlabSync(args.repo, cwd);
 
+    // Create through the REST API, not the `glab mr create` porcelain (#624).
+    // The porcelain once exited 0 and created nothing for a rework branch whose
+    // earlier MR had merged (claudecode-workflow #1545), leaving no MR and no
+    // error text to act on. The API either returns the new MR (with its iid) or
+    // an error body, and it creates whenever no OPEN MR exists for the source
+    // branch. The project rides in the URL (`:id` resolves from the cwd's
+    // remote when no repo is given), so there is no `-R`.
+    const project = projectSlugEncoded(args.repo);
+    // GitLab models a draft as the `Draft: ` title prefix.
+    const title =
+      args.draft && !DRAFT_TITLE.test(args.title) ? `Draft: ${args.title}` : args.title;
     const createCmd = [
-      'glab', 'mr', 'create',
-      '--title', args.title,
-      '--description', args.body,
-      '--target-branch', base,
-      '--source-branch', head,
-      '--yes',
+      'glab', 'api', '--method', 'POST', `projects/${project}/merge_requests`,
+      '--raw-field', `source_branch=${head}`,
+      '--raw-field', `target_branch=${base}`,
+      '--raw-field', `title=${title}`,
+      '--raw-field', `description=${args.body}`,
     ];
-    // Self-assign at creation (#577). glab's `--assignee` takes a username (not
-    // gh's `@me`), so resolve the current user first. Non-fatal: if resolution
-    // returns null (unauthed/offline), the MR is created unassigned rather than
-    // failing — a comfort must never block the create.
-    const self = resolveGitlabSelfSync(cwd);
-    if (self) createCmd.push('--assignee', self);
-    if (args.draft) createCmd.push('--draft');
-    if (args.repo !== undefined) createCmd.push('-R', args.repo);
+    // Self-assign at creation (#577). The API takes `assignee_id` (a number), so
+    // resolve the current user's id first. Non-fatal: if resolution returns null
+    // (unauthed/offline), the MR is created unassigned rather than failing — a
+    // comfort must never block the create.
+    const selfId = resolveGitlabSelfIdSync(cwd);
+    if (selfId !== null) createCmd.push('--raw-field', `assignee_id=${selfId}`);
 
     const result = runArgv(createCmd, cwd);
-    if (result.exitCode !== 0) {
-      const errText = (result.stderr + result.stdout).toLowerCase();
-      // glab says "Another open merge request already exists" on duplicate.
-      // Treat as the idempotent path: look up + return the existing MR.
-      if (errText.includes('already exists')) {
+    // `glab api` can exit 0 on an HTTP error and print the error body (#502), so
+    // a success is decided by the response carrying an MR (an integer iid), never
+    // by the exit code alone.
+    const created = result.exitCode === 0 ? parseCreatedMr(result.stdout) : null;
+    if (created === null) {
+      const out = `${result.stderr}\n${result.stdout}`.trim();
+      // runArgv's stderr falls back to "Command failed: <the whole command>" when
+      // the process wrote none, and that echo carries the title and description.
+      // Match the duplicate text only outside the echo, so an MR body that says
+      // "already exists" cannot send an unrelated failure down the duplicate path.
+      const theirs = `${result.stderr.startsWith('Command failed:') ? '' : result.stderr}\n${result.stdout}`;
+      // GitLab answers 409 "Another open merge request already exists for this
+      // source branch" on a duplicate (on either exit path). Treat as the
+      // idempotent path: look up + return the existing OPEN MR.
+      if (theirs.toLowerCase().includes('already exists')) {
         const existing = lookupGitlabMr(head, cwd, args.repo);
         if (existing) return { ok: true, data: existing };
         return {
           ok: false,
           code: 'mr_exists_lookup_failed',
-          error: `glab mr create: MR already exists for branch '${head}' but could not be found via lookup`,
+          error: `merge request create: an open MR already exists for branch '${head}' but could not be found via lookup`,
         };
       }
+      if (result.exitCode !== 0) {
+        return {
+          ok: false,
+          code: 'glab_mr_create_failed',
+          error: `glab api merge request create failed: ${out}`,
+        };
+      }
+      // Exit 0 with no MR in the response: there is nothing to report created,
+      // so this is a failure, never a success (#624). The body is GitLab's own
+      // message when it refused.
       return {
         ok: false,
-        code: 'glab_mr_create_failed',
-        error: `glab mr create failed: ${result.stderr.trim() || result.stdout.trim()}`,
+        code: 'glab_mr_create_no_iid',
+        error: `glab api merge request create for source_branch=${head} exited 0 but its response carried no merge request iid; no MR was reported created (response: ${out.slice(0, 300) || 'empty'})`,
       };
     }
-
-    // `glab mr create` doesn't print a URL on stdout. Re-fetch by
-    // source-branch via `glab api` (#383: the previous `glab mr view -F json`
-    // form rejected with "unknown shorthand flag" on every call, causing
-    // pr_create to report failure even when the MR was created — callers then
-    // fell back to a second `glab mr create` and hit a 409 conflict).
-    const found = fetchOpenedMrBySourceBranch(head, cwd, args.repo);
-    if (found === null) {
-      return {
-        ok: false,
-        code: 'glab_mr_view_failed',
-        error: `glab api lookup of MR for source_branch=${head} returned no opened MR after create; the create may have succeeded — verify in the GitLab UI`,
-      };
-    }
+    const found: PrCreateResponse = {
+      number: created.iid,
+      url: created.web_url,
+      state: 'open',
+      head: created.source_branch ?? head,
+      base: created.target_branch ?? base,
+      created: false,
+    };
     // Additively self-assign the author to the issues this MR closes (#578).
     // Non-fatal — the MR already exists; a failed assign is a warning, not an error.
     const linked = selfAssignLinkedIssuesGitlab(args.body, cwd, args.repo);

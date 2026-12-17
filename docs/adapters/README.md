@@ -737,8 +737,9 @@ Flags the GitLab adapters depend on (`lib/adapters/pr-merge-gitlab.ts`,
 | `--squash` / `--rebase` | `glab mr merge` | Strategy selection (#474); a merge commit is glab's default (no flag). |
 | `--squash-message` | `glab mr merge` | Squash-commit subject (squash-only). |
 | `--remove-source-branch`, `--yes` | `glab mr merge` | Delete source branch; non-interactive. |
-| `-R` | `glab mr merge`, `glab mr create` | Target repo (GitLab uses `-R`, **not** `--repo` — see `lesson_origin_ops_pitfalls.md`). |
-| `--title`, `--description`, `--source-branch`, `--target-branch`, `--draft` | `glab mr create` | MR creation. |
+| `-R` | `glab mr merge` | Target repo (GitLab uses `-R`, **not** `--repo` — see `lesson_origin_ops_pitfalls.md`). `pr_create` carries the project in the API path instead. |
+| `--title`, `--description`, `--source-branch`, `--target-branch`, `--draft` | `glab mr create` (`work_item` type `mr` only) | MR creation through the porcelain. `pr_create` does not use it (#624). |
+| `--method POST`, `--raw-field <k>=<v>` | `glab api` | `pr_create` on GitLab: `projects/<enc>/merge_requests` with `source_branch`, `target_branch`, `title`, `description`, `assignee_id`; a draft is the `Draft: ` title prefix (#624). The response carries the iid. |
 | `glab api <path>` (URL-encoded project paths) | `glab api` | The only JSON read path: the REST client (`gitlab-api.ts`) and every adapter read, including issues (`work-item-update-gitlab.ts`) and labels (`label-list-gitlab.ts`, `label-create-gitlab.ts`). `--jq`, `-F/--format` and `--output json` are all **absent** on 1.36.0, so JSON is parsed in-process. No view or list subcommand is asked for `-F json` (#594). |
 
 ### 10.2 `gh` — minimum **2.45.0**

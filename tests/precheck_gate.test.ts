@@ -359,10 +359,10 @@ describe('pr_create — the precheck gate', () => {
     onExec('/repository/branches/', JSON.stringify({ name: 'feature/592-x', commit: { id: SHA } }));
     // `glab api` exits 0 on an HTTP error and prints the body (#502).
     onExec('/statuses?name=precheck', JSON.stringify({ message: '403 Forbidden' }));
-    onExec('glab mr create', 'https://gitlab.com/org/repo/-/merge_requests/5\n');
+    onExec('glab api --method POST', JSON.stringify({ iid: 5, web_url: 'https://gitlab.com/org/repo/-/merge_requests/5' }));
     const r = parse(await prCreate.execute({ ...base, squash_message: VALID_SQUASH_MESSAGE }));
     expect(r.code).toBe('precheck_unreadable');
-    expect(call('glab mr create')).toBe('');
+    expect(call('glab api --method POST')).toBe('');
   });
 
   test('gitlab: a pass lets the create through', async () => {
@@ -370,10 +370,9 @@ describe('pr_create — the precheck gate', () => {
     onExec('git branch --show-current', 'feature/592-x\n');
     onExec('/repository/branches/', JSON.stringify({ name: 'feature/592-x', commit: { id: SHA } }));
     glStatus('success');
-    onExec('glab mr create', 'https://gitlab.com/org/repo/-/merge_requests/5\n');
     onExec(
-      'merge_requests?source_branch',
-      JSON.stringify([{ iid: 5, web_url: 'https://gitlab.com/org/repo/-/merge_requests/5', state: 'opened', source_branch: 'feature/592-x', target_branch: 'main' }]),
+      'glab api --method POST',
+      JSON.stringify({ iid: 5, web_url: 'https://gitlab.com/org/repo/-/merge_requests/5', state: 'opened', source_branch: 'feature/592-x', target_branch: 'main' }),
     );
     const r = parse(await prCreate.execute({ ...base, squash_message: VALID_SQUASH_MESSAGE }));
     expect(r.ok).toBe(true);
